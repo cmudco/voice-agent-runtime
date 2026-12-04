@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import httpx
 from loguru import logger
 
-from runtime.settings import get_settings
+from runtime.settings import STT_PROVIDERS, get_settings
 
 settings = get_settings()
 
@@ -32,6 +32,10 @@ class SessionContext:
     turn_mode: str = "auto"
     # Brain model chosen for the agent in Socratic Bots; empty = runtime default.
     llm_model: str = ""
+    # Speech-to-text engine chosen for the agent; empty = runtime default.
+    stt_provider: str = ""
+    # "pipeline" (speech-to-text, brain, voice) or "gemini_live" (one model).
+    runtime: str = "pipeline"
     # The backend that owns this session. Resolved by probing the configured
     # backends (staging/prod share one runtime) so the later conversation
     # callbacks are sent back to the same backend that served the context.
@@ -65,6 +69,8 @@ def _build_context(data: dict, backend_url: str) -> SessionContext:
         turn_timeout_secs=int(data.get("turn_timeout_secs", 7)),
         turn_mode="push_to_talk" if data.get("turn_mode") == "push_to_talk" else "auto",
         llm_model=str(data.get("llm_model") or "").strip(),
+        stt_provider=data.get("stt_provider") if data.get("stt_provider") in STT_PROVIDERS else "",
+        runtime="gemini_live" if data.get("runtime") == "gemini_live" else "pipeline",
         backend_url=backend_url,
     )
 

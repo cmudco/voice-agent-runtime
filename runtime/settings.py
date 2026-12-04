@@ -32,6 +32,15 @@ class RuntimeSettings:
     llm_fallback_models: list[str]
     llm_ttfb_deadline_secs: float
     llm_response_timeout_secs: float
+    # STT engine for exam sessions: "mistral" (Voxtral realtime, with the
+    # liveness watchdog and Whisper backup) or "gemini" (Gemini Live
+    # transcription; the watchdog replays through Mistral's socket API, so it
+    # does not apply).
+    stt_provider: str
+    gemini_stt_model: str
+    # Gemini Live speech-to-speech, for agents that pick the gemini_live runtime.
+    gemini_live_model: str
+    gemini_live_voice: str
     mistral_stt_model: str
     mistral_stt_target_delay_ms: int
     mistral_tts_model: str
@@ -80,6 +89,8 @@ class RuntimeSettings:
     stt_reconnect_timeout_secs: float
     stt_reconnect_cap_secs: float
 
+
+STT_PROVIDERS = frozenset({"mistral", "gemini"})
 
 # Built-in origins cover local Vite ports only. Every deployment lists its own
 # frontends in VOICE_RUNTIME_CORS_ORIGINS.
@@ -137,6 +148,11 @@ def get_settings() -> RuntimeSettings:
         raise ValueError("VOICE_RUNTIME_WHISPER_TOKEN is required when Whisper is enabled")
     if whisper_url and float(os.environ.get("VOICE_RUNTIME_STT_LIVENESS_DEADLINE_SECS", "4")) <= 0:
         raise ValueError("Whisper fallback requires a positive STT liveness deadline")
+    stt_provider = os.environ.get("VOICE_RUNTIME_STT_PROVIDER", "mistral").strip().lower()
+    if stt_provider not in STT_PROVIDERS:
+        raise ValueError(f"VOICE_RUNTIME_STT_PROVIDER must be one of {sorted(STT_PROVIDERS)}")
+    if stt_provider == "gemini" and not os.environ.get("GEMINI_API_KEY"):
+        raise ValueError("VOICE_RUNTIME_STT_PROVIDER=gemini requires GEMINI_API_KEY")
     return RuntimeSettings(
         mistral_api_key=os.environ.get("MISTRAL_API_KEY", ""),
         sentry_dsn=os.environ.get("SENTRY_DSN", ""),
@@ -167,6 +183,10 @@ def get_settings() -> RuntimeSettings:
         llm_response_timeout_secs=float(
             os.environ.get("VOICE_RUNTIME_LLM_RESPONSE_TIMEOUT_SECS", "30.0")
         ),
+        stt_provider=stt_provider,
+        gemini_stt_model=os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-transcribe-live"),
+        gemini_live_model=os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live"),
+        gemini_live_voice=os.environ.get("GEMINI_LIVE_VOICE", "Charon"),
         mistral_stt_model=os.environ.get(
             "MISTRAL_STT_MODEL",
             "voxtral-mini-transcribe-realtime-2602",

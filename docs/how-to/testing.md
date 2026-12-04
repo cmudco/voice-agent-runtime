@@ -20,6 +20,10 @@ Add `-v` to see each test name. The suite runs in about ten seconds and makes no
 | `tests/test_preflight.py` | the Whisper deploy gate |
 | `tests/test_session_lifecycle.py` | session start/end, exit reasons, end acknowledgements |
 | `tests/test_stt_fallback.py` | STT watchdog, rebuild and replay, Whisper hand-off and revert |
+| `tests/test_gemini_stt.py` | Gemini engine settings, replay and backup hand-off |
+| `tests/test_llm_resilience.py` | the brain's chat-completion request |
+| `tests/test_browser_events.py` | agent transcript turns sent to the browser |
+| `tests/test_session_cost.py` | what a session cost, from minutes and tokens |
 | `tests/test_turn_recovery.py` | interruption recovery |
 | `tests/test_speech_policy.py`, `tests/test_speech_text.py` | what is and is not spoken |
 

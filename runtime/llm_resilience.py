@@ -121,7 +121,7 @@ class ResilientLLMService(OpenAILLMService):
 
     async def get_chat_completions(self, context: LLMContext):
         adapter = self.get_llm_adapter()
-        params_from_context = adapter.get_llm_invocation_params(
+        params_from_context = await adapter.get_llm_invocation_params(
             context,
             system_instruction=None,
             convert_developer_to_user=True,
