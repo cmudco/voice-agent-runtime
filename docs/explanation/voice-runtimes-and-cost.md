@@ -133,7 +133,7 @@ sequenceDiagram
     S->>S: Save VoiceConversation.cost_usd
     S->>D: POST /api/internal/upload/<br/>transcript PDF + cost_usd + tokens + model
     D->>D: Store the PDF in the owner's files
-    D->>D: Debit owner's wallet<br/>source VOICE_USAGE, "Voice session: <agent>"
+    D->>D: Debit owner's wallet<br/>source VOICE_USAGE, with tokens and model
 ```
 
 What each service changed:
@@ -147,9 +147,13 @@ What each service changed:
   `WalletService.record_voice_usage`, which stores the tokens and model on the transaction. That records a `VOICE_USAGE` debit that can go below zero,
   because the session has already happened.
 
-Example from a local exam: the runtime priced a session at $0.016696, Socratic Bots stored it, and
-the owner's wallet went from $4.974219 to $4.957523 with the line "Voice session: STT engine test
-(local)".
+Each wallet line explains itself: duration, runtime and what each part cost. For example:
+
+> Voice session: Photosynthesis oral check · 2m 16s · Standard · speech-to-text
+> gemini-3.5-transcribe-live 2.3 min $0.0208 · gemini-3.1-flash-lite 1,434 in / 93 out tokens $0.0005
+
+> Voice session: Photosynthesis oral check · 0m 57s · Gemini Live · gemini-4-live 1,472 in / 516 out
+> tokens $0.0077
 
 ### Known gaps
 
