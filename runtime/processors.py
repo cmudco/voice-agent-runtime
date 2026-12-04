@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from pipecat.audio.utils import calculate_audio_volume
+from pipecat.audio.volume import VOLUME_WINDOW_SECS
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
@@ -87,10 +88,10 @@ class AudioInputDebugProcessor(FrameProcessor):
     """
 
     SUMMARY_INTERVAL_SECS = 5.0
-    # VAD-comparable volume is computed over sub-chunks about this long, so a
-    # short utterance inside an otherwise quiet window still shows its true
-    # loudness instead of being averaged away.
-    VOLUME_CHUNK_SECS = 0.25
+    # VAD-comparable volume is computed over sub-chunks the length of the VAD's
+    # own loudness window, so a short utterance inside an otherwise quiet
+    # window still shows its true loudness instead of being averaged away.
+    VOLUME_CHUNK_SECS = VOLUME_WINDOW_SECS
 
     def __init__(self, session_id: str, *, min_volume: float, confidence: float):
         super().__init__()
@@ -195,6 +196,8 @@ class BrowserEventProcessor(FrameProcessor):
         self._agent_preview_context_id: str | None = None
         self._agent_context_id: str | None = None
         self._agent_turn_id = 0
+        # Context ids alone cannot mark a new reply: Gemini Live sends none.
+        self._agent_turn_open = False
         self._agent_audio_started = False
         self._agent_expects_llm_end = False
 
@@ -254,6 +257,7 @@ class BrowserEventProcessor(FrameProcessor):
         self._agent_preview_parts = []
         self._agent_preview_context_id = None
         self._agent_context_id = None
+        self._agent_turn_open = False
         self._agent_audio_started = False
         self._agent_expects_llm_end = False
 
@@ -286,6 +290,7 @@ class BrowserEventProcessor(FrameProcessor):
             self._agent_preview_parts.clear()
             self._agent_preview_context_id = None
             self._agent_context_id = None
+            self._agent_turn_open = False
             self._agent_expects_llm_end = False
             self._turn_coordinator.clear_preview_turn()
 
@@ -305,8 +310,9 @@ class BrowserEventProcessor(FrameProcessor):
             await self._emit({"type": "listening", "isListening": False})
 
         elif isinstance(frame, TTSStartedFrame):
-            is_new_context = frame.context_id != self._agent_context_id
+            is_new_context = not self._agent_turn_open or frame.context_id != self._agent_context_id
             if is_new_context:
+                self._agent_turn_open = True
                 self._agent_context_id = frame.context_id
                 self._agent_turn_id = self._turn_coordinator.start_audio_turn()
                 self._agent_parts = []
@@ -393,9 +399,15 @@ class UserTranscriptProcessor(FrameProcessor):
         self._user_turn_id = 0
         self._active_user_turn_id: int | None = None
         self._interim_logged_turn_id: int | None = None
-        self._ptt_turn_open = False
-        self._ptt_segments: list[str] = []
-        self._ptt_entry: dict | None = None
+        # One answer is one user turn. STT finals mark pauses inside it: Gemini
+        # finalizes at its own pauses mid-answer, Voxtral once after the turn.
+        self._turn_open = False
+        self._segments: list[str] = []
+        self._entry: dict | None = None
+        # Gemini Live delivers the student's words after the agent starts its
+        # reply; they are stamped when the student spoke, not when they arrived.
+        self._turn_started_secs: float | None = None
+        self._agent_replied = False
 
     def _ensure_user_turn_id(self) -> int:
         if self._active_user_turn_id is None:
@@ -403,57 +415,12 @@ class UserTranscriptProcessor(FrameProcessor):
             self._active_user_turn_id = self._user_turn_id
         return self._active_user_turn_id
 
-    async def _emit_user_transcript(self, text: str, *, is_final: bool) -> None:
-        normalized = _normalize_transcript_text([text])
-        if not normalized:
-            return
-        turn_id = self._ensure_user_turn_id()
-        if not is_final and turn_id != self._interim_logged_turn_id:
-            # First interim of the turn proves STT is hearing the student even
-            # when the turn later fails to finalize into a transcript.
-            self._interim_logged_turn_id = turn_id
-            logger.info(
-                "Pipecat session {} user transcript first interim turn={} text={!r}",
-                self._recorder.session_id,
-                turn_id,
-                normalized[:60],
-            )
-        entry = (
-            self._recorder.add_transcript("user", normalized)
-            if is_final
-            else {"message": normalized, "timeInCallSecs": self._recorder.duration_seconds()}
-        )
-        await self.push_frame(
-            OutputTransportMessageUrgentFrame(
-                message={
-                    "type": "transcript_update",
-                    "role": "user",
-                    "message": entry["message"],
-                    "content": entry["message"],
-                    "timeInCallSecs": entry["timeInCallSecs"],
-                    "turnId": turn_id,
-                    "isFinal": is_final,
-                }
-            ),
-            FrameDirection.DOWNSTREAM,
-        )
-        if is_final:
-            logger.info(
-                "Pipecat session {} user transcript FINAL turn={} chars={} text={!r}",
-                self._recorder.session_id,
-                turn_id,
-                len(normalized),
-                normalized[:90],
-            )
-            await self.push_frame(
-                OutputTransportMessageUrgentFrame(
-                    message={"type": "processing", "isProcessing": True}
-                ),
-                FrameDirection.DOWNSTREAM,
-            )
-            self._active_user_turn_id = None
+    def _start_answer(self) -> None:
+        self._segments = []
+        self._entry = None
+        self._active_user_turn_id = None
 
-    async def _emit_ptt_update(self, message: str, *, is_final: bool, time_in_call: float) -> None:
+    async def _emit_update(self, message: str, *, is_final: bool, time_in_call: float) -> None:
         await self.push_frame(
             OutputTransportMessageUrgentFrame(
                 message={
@@ -469,78 +436,98 @@ class UserTranscriptProcessor(FrameProcessor):
             FrameDirection.DOWNSTREAM,
         )
 
-    async def _emit_ptt_processing(self) -> None:
+    async def _emit_processing(self) -> None:
         await self.push_frame(
             OutputTransportMessageUrgentFrame(message={"type": "processing", "isProcessing": True}),
             FrameDirection.DOWNSTREAM,
         )
 
-    async def _ptt_interim(self, text: str) -> None:
-        # Words landing after the student pressed Done must not reopen the answer.
-        if not self._ptt_turn_open:
+    async def _interim(self, text: str) -> None:
+        # Words landing after the turn ended must not reopen the answer.
+        if not self._turn_open:
             return
-        message = _normalize_transcript_text([*self._ptt_segments, text])
+        message = _normalize_transcript_text([*self._segments, text])
         if not message:
             return
-        time_in_call = (
-            self._ptt_entry["timeInCallSecs"] if self._ptt_entry else self._recorder.duration_seconds()
-        )
-        await self._emit_ptt_update(message, is_final=False, time_in_call=time_in_call)
+        turn_id = self._ensure_user_turn_id()
+        if turn_id != self._interim_logged_turn_id:
+            # First interim of the turn proves STT is hearing the student even
+            # when the turn later fails to finalize into a transcript.
+            self._interim_logged_turn_id = turn_id
+            logger.info(
+                "Pipecat session {} user transcript first interim turn={} text={!r}",
+                self._recorder.session_id,
+                turn_id,
+                message[:60],
+            )
+        if self._entry:
+            time_in_call = self._entry["timeInCallSecs"]
+        elif self._turn_started_secs is not None:
+            time_in_call = self._turn_started_secs
+        else:
+            time_in_call = self._recorder.duration_seconds()
+        await self._emit_update(message, is_final=False, time_in_call=time_in_call)
 
-    async def _ptt_final(self, text: str) -> None:
-        """STT finals mark pauses here; only the student's press ends the answer."""
+    async def _final(self, text: str) -> None:
         normalized = _normalize_transcript_text([text])
         if not normalized:
             return
-        self._ptt_segments.append(normalized)
-        message = _normalize_transcript_text(self._ptt_segments)
-        first_segment = self._ptt_entry is None
+        # Push-to-talk: only the student's press ends the answer, so a late
+        # final still belongs to it. Auto turns have no press to anchor a late
+        # final to the right answer, so it stands alone.
+        if not self._turn_open and self._push_to_talk is None:
+            self._start_answer()
+        self._segments.append(normalized)
+        message = _normalize_transcript_text(self._segments)
+        first_segment = self._entry is None
         if first_segment:
-            self._ptt_entry = self._recorder.add_transcript("user", message)
+            self._entry = self._recorder.add_transcript(
+                "user", message, time_in_call=self._turn_started_secs
+            )
         else:
             # Kept current per segment so ending the session mid-answer still saves every word.
-            self._ptt_entry["message"] = message
+            self._entry["message"] = message
         self._ensure_user_turn_id()
-        await self._emit_ptt_update(
-            message,
-            is_final=not self._ptt_turn_open,
-            time_in_call=self._ptt_entry["timeInCallSecs"],
-        )
-        if first_segment and not self._ptt_turn_open:
-            await self._emit_ptt_processing()
+        await self._emit_update(message, is_final=not self._turn_open, time_in_call=self._entry["timeInCallSecs"])
+        if first_segment and not self._turn_open:
+            self._log_final(len(self._segments))
+            if not self._agent_replied:
+                await self._emit_processing()
 
-    async def _ptt_close_turn(self) -> None:
-        self._ptt_turn_open = False
-        if self._ptt_entry is None:
+    async def _close_turn(self) -> None:
+        self._turn_open = False
+        if self._entry is None:
             return
+        self._log_final(len(self._segments))
+        await self._emit_update(self._entry["message"], is_final=True, time_in_call=self._entry["timeInCallSecs"])
+        if not self._agent_replied:
+            await self._emit_processing()
+
+    def _log_final(self, segments: int) -> None:
         logger.info(
-            "Pipecat session {} user transcript FINAL turn={} chars={} segments={}",
+            "Pipecat session {} user transcript FINAL turn={} chars={} segments={} text={!r}",
             self._recorder.session_id,
             self._active_user_turn_id,
-            len(self._ptt_entry["message"]),
-            len(self._ptt_segments),
+            len(self._entry["message"]),
+            segments,
+            self._entry["message"][:90],
         )
-        await self._emit_ptt_update(
-            self._ptt_entry["message"],
-            is_final=True,
-            time_in_call=self._ptt_entry["timeInCallSecs"],
-        )
-        await self._emit_ptt_processing()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, UserStartedSpeakingFrame):
-            if self._push_to_talk is not None:
-                self._ptt_turn_open = True
-                self._ptt_segments = []
-                self._ptt_entry = None
-                self._active_user_turn_id = None
+            self._turn_open = True
+            self._turn_started_secs = self._recorder.duration_seconds()
+            self._agent_replied = False
+            self._start_answer()
             self._ensure_user_turn_id()
 
+        elif isinstance(frame, BotStartedSpeakingFrame):
+            self._agent_replied = True
+
         elif isinstance(frame, UserStoppedSpeakingFrame):
-            if self._push_to_talk is not None:
-                await self._ptt_close_turn()
+            await self._close_turn()
 
         elif isinstance(frame, InterimTranscriptionFrame):
             # Report recognition progress; the watchdog ignores empty or
@@ -550,10 +537,7 @@ class UserTranscriptProcessor(FrameProcessor):
             text = _clean_transcript_text(frame.text or "")
             if text:
                 frame = replace(frame, text=text)
-                if self._push_to_talk is not None:
-                    await self._ptt_interim(text)
-                else:
-                    await self._emit_user_transcript(text, is_final=False)
+                await self._interim(text)
 
         elif isinstance(frame, TranscriptionFrame):
             if self._liveness_watchdog is not None:
@@ -571,10 +555,7 @@ class UserTranscriptProcessor(FrameProcessor):
                         text[:90],
                     )
                 frame = replace(frame, text=text)
-                if self._push_to_talk is not None:
-                    await self._ptt_final(text)
-                else:
-                    await self._emit_user_transcript(text, is_final=True)
+                await self._final(text)
 
         await self.push_frame(frame, direction)
 

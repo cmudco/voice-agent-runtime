@@ -41,18 +41,24 @@ class SessionRecorder:
         self._last_agent_audio_at: float | None = None
         self._notified = False
         self._started_notified = False
+        # Set by the pipeline: prices the session's usage for the final callback.
+        self.price_session = None
         self._started_notification_task: asyncio.Task | None = None
 
     def duration_seconds(self) -> int:
         return int(time.monotonic() - self._started_at)
 
-    def add_transcript(self, role: str, message: str) -> dict:
+    def add_transcript(self, role: str, message: str, *, time_in_call: float | None = None) -> dict:
+        """Record a line; ``time_in_call`` places a late-arriving one where it was said."""
         entry = {
             "role": role,
             "message": message,
-            "timeInCallSecs": self.duration_seconds(),
+            "timeInCallSecs": self.duration_seconds() if time_in_call is None else time_in_call,
         }
-        self.transcript.append(entry)
+        index = len(self.transcript)
+        while index and self.transcript[index - 1]["timeInCallSecs"] > entry["timeInCallSecs"]:
+            index -= 1
+        self.transcript.insert(index, entry)
         self.health_event('transcript_' + role)
         if role == "user":
             self._last_user_final_at = time.monotonic()
@@ -197,6 +203,9 @@ class SessionRecorder:
         })
         logger.info("Pipecat session {} health summary={}", self.session_id, health)
 
+        if self.price_session is not None:
+            self.metrics["cost"] = self.price_session()
+            logger.info("Pipecat session {} cost {}", self.session_id, self.metrics["cost"])
         callback_url = f"{self.backend_url}/api/voice/runtime/conversation-ended/"
         payload = {
             "sessionId": self.session_id,

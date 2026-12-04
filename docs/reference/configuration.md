@@ -35,10 +35,14 @@ The backend points at the runtime with `VOICE_RUNTIME_PUBLIC_URL`.
 | `VOICE_RUNTIME_ICE_SERVERS` | `stun:stun.l.google.com:19302` | STUN/TURN URLs for WebRTC. See [docs/how-to/deploy.md](../how-to/deploy.md#webrtc-stun-and-turn). |
 | `VOICE_RUNTIME_CORS_ORIGINS` | empty; **Required** in production | Comma-separated browser origins of your frontends. They are added to a built-in list of `http://localhost:5173`, `http://localhost:5174` and their `127.0.0.1` forms. |
 
-## Speech-to-text (Mistral Voxtral)
+## Speech-to-text
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `VOICE_RUNTIME_STT_PROVIDER` | `mistral` | Speech-to-text engine for exam sessions whose agent does not choose one: `mistral` (Voxtral realtime) or `gemini` (Gemini Live transcription, English-hinted). Both get the liveness watchdog and the Whisper backup. `gemini` requires `GEMINI_API_KEY`; an agent that chooses Gemini on a runtime without the key falls back to Voxtral. The STT Lab picks its engine per session. |
+| `GEMINI_STT_MODEL` | `gemini-3.5-transcribe-live` | Gemini Live transcription model, used when the provider is `gemini`. |
+| `GEMINI_LIVE_MODEL` | `gemini-4-live` | Speech-to-speech model for agents that choose the Gemini Live runtime. Needs `GEMINI_API_KEY`; without it those agents run the standard pipeline. |
+| `GEMINI_LIVE_VOICE` | `Charon` | Gemini voice for Gemini Live agents. |
 | `MISTRAL_STT_MODEL` | `voxtral-mini-transcribe-realtime-2602` | Realtime transcription model. |
 | `MISTRAL_STT_TARGET_DELAY_MS` | `600` | Target transcription delay passed to Voxtral. Lower is faster but less accurate. |
 | `VOICE_RUNTIME_STT_LIVENESS_DEADLINE_SECS` | `4.0` | Seconds allowed between VAD closing a turn and the first transcript before the STT connection is treated as dead and rebuilt with a replay. `<= 0` disables the watchdog. Must be positive when the Whisper backup is enabled (startup fails otherwise). |
@@ -66,7 +70,7 @@ See [docs/how-to/whisper-backup.md](../how-to/whisper-backup.md).
 | `VOICE_RUNTIME_LLM_RESPONSE_TIMEOUT_SECS` | `30.0` | Total time allowed for one reply. |
 | `OPENAI_API_KEY` | empty | Enables OpenAI models in the fallback chain. |
 | `ANTHROPIC_API_KEY` | empty | Enables Anthropic models (via Anthropic's OpenAI-compatible endpoint). |
-| `GEMINI_API_KEY` | empty | Enables Gemini models (via Google's OpenAI-compatible endpoint). |
+| `GEMINI_API_KEY` | empty | Enables Gemini brain models (via Google's OpenAI-compatible endpoint) and Gemini speech-to-text. |
 
 ## Text-to-speech
 

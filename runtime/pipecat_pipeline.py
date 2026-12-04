@@ -5,7 +5,7 @@ from runtime.speech_text import SpeechTextGuard
 
 from loguru import logger
 
-from pipecat.frames.frames import OutputTransportMessageUrgentFrame, TTSSpeakFrame
+from pipecat.frames.frames import LLMRunFrame, OutputTransportMessageUrgentFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -29,6 +29,7 @@ import sentry_sdk
 from runtime.llm_providers import build_candidates
 from runtime.llm_resilience import ResilientLLMService
 from runtime.sentry import tag_session
+from runtime.session_cost import CostMeter, SessionCost
 from runtime.audio_constants import (
     AGENT_OUTPUT_SAMPLE_RATE,
     BROWSER_INPUT_SAMPLE_RATE,
@@ -50,6 +51,8 @@ from runtime.turn_recovery import TurnRecovery, RecoveryInputProcessor, Recovery
 from runtime.session_context import SessionContext
 from runtime.session_tokens import SessionClaims
 from runtime.settings import get_settings
+from runtime.gemini_live import build_gemini_live
+from runtime.gemini_stt import build_gemini_stt
 from runtime.stt_resilience import ResilientMistralSTTService, SttLivenessWatchdog
 from runtime.whisper_client import WhisperClient
 from runtime.speech_policy import SpeechRecoveryPolicy
@@ -71,94 +74,32 @@ settings = get_settings()
 PTT_STOP_TIMEOUT_MARGIN_SECS = 10.0
 
 
-async def _run_transport_session(
-    transport: SmallWebRTCTransport,
-    claims: SessionClaims,
-    context: "SessionContext",
-    recorder: SessionRecorder,
-) -> None:
-    """Build and run the Pipecat WebRTC pipeline for one browser session."""
-    tag_session(claims, context.backend_url)
-    kokoro_voice = resolve_kokoro_voice(context.voice_id, settings.kokoro_voice)
-    recorder.metrics["kokoroVoice"] = kokoro_voice
-    logger.info(
-        (
-            "Pipecat WebRTC session {} starting with stt_target_delay_ms={}, "
-            "vad_stop_secs={}, vad_start_secs={}, vad_confidence={}, vad_min_volume={}, "
-            "user_turn_stop_timeout={}, stt_model={}, llm_model={}, tts_provider={}, "
-            "tts_transport={}, kokoro_voice={}"
-        ),
-        claims.session_id,
-        settings.mistral_stt_target_delay_ms,
-        settings.vad_stop_secs,
-        settings.vad_start_secs,
-        settings.vad_confidence,
-        settings.vad_min_volume,
-        settings.user_turn_stop_timeout,
-        settings.mistral_stt_model,
-        settings.mistral_llm_model,
-        settings.tts_provider,
-        settings.tts_transport,
-        kokoro_voice,
-    )
-
-    # Native streaming STT. Pipecat's MistralSTTService uses the official
-    # Mistral realtime SDK path (`/v1/audio/transcriptions/realtime`) and emits
-    # interim + final transcription frames, so the user turn can be finalized by
-    # Pipecat's normal streaming turn model instead of the old batch-STT shim.
-    # Important: pipecat-ai 1.2.1 exposes a `language` setting here, but the
-    # installed Mistral realtime SDK connect/update_session methods do not
-    # accept a language parameter. Treat realtime STT as multilingual auto-detect
-    # in logs/metrics rather than assuming the provider is hard-locked to
-    # English.
-    # ResilientMistralSTTService adds socket-rebuild + replay on top; Mistral's
-    # realtime gateway sometimes issues "dud" sessions that accept audio but
-    # never transcribe (mute-but-open socket, eventually a 1011 upstream
-    # error), which the base service cannot detect. See runtime/stt_resilience.
-    stt = ResilientMistralSTTService(
-        api_key=settings.mistral_api_key,
-        sample_rate=BROWSER_INPUT_SAMPLE_RATE,
-        target_streaming_delay_ms=settings.mistral_stt_target_delay_ms,
-        settings=MistralSTTService.Settings(
-            model=settings.mistral_stt_model,
-            language=Language.EN if _is_english_session(context.language) else None,
-        ),
-    )
-    async def stage_event(event):
-        recorder.health_event("stage_" + event["voiceStage"])
-        await stt.push_frame(OutputTransportMessageUrgentFrame(message=event))
-
-    stage_tracker = VoiceStageTracker(stage_event)
-
-    async def stt_event(event):
-        await stage_tracker.recognition_event(event["event"])
-        recorder.health_event("stt_" + event["event"])
-        await stt.push_frame(OutputTransportMessageUrgentFrame(message={
-            "type": "stt_status", **event,
-        }))
-
-    stt_watchdog = (
-        SttLivenessWatchdog(
-            claims.session_id,
-            stt,
+def _build_stt(english: bool, gemini_stt: bool):
+    if gemini_stt:
+        return build_gemini_stt(settings, english=english)
+    else:
+        # Native streaming STT. Pipecat's MistralSTTService uses the official
+        # Mistral realtime SDK path (`/v1/audio/transcriptions/realtime`) and
+        # emits interim + final transcription frames. The Mistral realtime SDK
+        # accepts no language parameter, so treat it as multilingual
+        # auto-detect rather than hard-locked to English.
+        # ResilientMistralSTTService adds socket-rebuild + replay on top;
+        # Mistral's realtime gateway sometimes issues "dud" sessions that
+        # accept audio but never transcribe (mute-but-open socket, eventually a
+        # 1011 upstream error), which the base service cannot detect. See
+        # runtime/stt_resilience.
+        return ResilientMistralSTTService(
+            api_key=settings.mistral_api_key,
             sample_rate=BROWSER_INPUT_SAMPLE_RATE,
-            deadline_secs=settings.stt_liveness_deadline_secs,
-            event_sink=stt_event,
-            policy=SpeechRecoveryPolicy(progress_timeout=settings.stt_progress_timeout_secs,
-                                        reconnect_timeout=settings.stt_reconnect_timeout_secs,
-                                        reconnect_cap=settings.stt_reconnect_cap_secs),
-            fallback=WhisperClient(settings.whisper_url, settings.whisper_token,
-                                   language="en" if _is_english_session(context.language) else None)
-            if settings.whisper_url and settings.whisper_token else None,
+            target_streaming_delay_ms=settings.mistral_stt_target_delay_ms,
+            settings=MistralSTTService.Settings(
+                model=settings.mistral_stt_model,
+                language=Language.EN if english else None,
+            ),
         )
-        if settings.stt_liveness_deadline_secs > 0
-        else None
-    )
-    logger.info(
-        "Pipecat session {} STT language_hint={} effective_realtime_language_mode=auto-detect",
-        claims.session_id,
-        "en" if _is_english_session(context.language) else "auto",
-    )
+
+
+def _build_tts(claims: SessionClaims, context: SessionContext, kokoro_voice: str):
     # TTS engine (VOICE_RUNTIME_TTS_PROVIDER) and transport
     # (VOICE_RUNTIME_TTS_TRANSPORT) select one of three paths:
     #   kokoro + webrtc — streaming over the WebRTC track (tested production
@@ -174,7 +115,7 @@ async def _run_transport_session(
         # there is no per-utterance buffering pause. No WAVs are written, so the
         # frontend must play the WebRTC track (it's told to via runtime_ready).
         # It resamples Kokoro's native 24k straight to the 48k transport rate.
-        tts = KokoroTTSService(
+        return KokoroTTSService(
             sample_rate=AGENT_OUTPUT_SAMPLE_RATE,
             text_transforms=[("*", _normalize_tts_text)],
             settings=KokoroTTSService.Settings(
@@ -185,7 +126,7 @@ async def _run_transport_session(
             voices_path=settings.kokoro_voices_path or None,
         )
     elif settings.tts_provider == "kokoro":
-        tts = BufferedKokoroTTSService(
+        return BufferedKokoroTTSService(
             sample_rate=KOKORO_TTS_SAMPLE_RATE,
             text_transforms=[("*", _normalize_tts_text)],
             settings=KokoroTTSService.Settings(
@@ -199,7 +140,7 @@ async def _run_transport_session(
             session_id=claims.session_id,
         )
     else:
-        tts = BufferedMistralTTSService(
+        return BufferedMistralTTSService(
             api_key=settings.mistral_api_key,
             sample_rate=MISTRAL_TTS_SAMPLE_RATE,
             text_transforms=[("*", _normalize_tts_text)],
@@ -216,6 +157,9 @@ async def _run_transport_session(
             # Enables stable HTTP playback of pre-rendered agent utterances.
             session_id=claims.session_id,
         )
+
+
+def _build_brain(claims: SessionClaims, context: SessionContext, recorder: SessionRecorder):
     candidates, keyless = build_candidates(
         context.llm_model or settings.mistral_llm_model,
         settings.llm_fallback_models,
@@ -244,7 +188,7 @@ async def _run_transport_session(
             level="warning",
         )
 
-    llm = ResilientLLMService(
+    return ResilientLLMService(
         candidates=candidates,
         ttfb_deadline_secs=settings.llm_ttfb_deadline_secs,
         response_timeout_secs=settings.llm_response_timeout_secs,
@@ -257,15 +201,134 @@ async def _run_transport_session(
         ),
     )
 
+
+async def _run_transport_session(
+    transport: SmallWebRTCTransport,
+    claims: SessionClaims,
+    context: "SessionContext",
+    recorder: SessionRecorder,
+) -> None:
+    """Build and run the Pipecat WebRTC pipeline for one browser session."""
+    tag_session(claims, context.backend_url)
+    kokoro_voice = resolve_kokoro_voice(context.voice_id, settings.kokoro_voice)
+    recorder.metrics["kokoroVoice"] = kokoro_voice
+    english = _is_english_session(context.language)
+    live = context.runtime == "gemini_live"
+    if live and not settings.gemini_api_key:
+        logger.warning("Pipecat session {} agent chose Gemini Live but GEMINI_API_KEY is not set "
+                       "on this runtime; using the standard pipeline", claims.session_id)
+        live = False
+    recorder.metrics["voiceRuntime"] = "gemini_live" if live else "pipeline"
+    stt_provider = context.stt_provider or settings.stt_provider
+    if stt_provider == "gemini" and not settings.gemini_api_key:
+        logger.warning("Pipecat session {} agent chose Gemini speech-to-text but GEMINI_API_KEY "
+                       "is not set on this runtime; using Voxtral", claims.session_id)
+        stt_provider = "mistral"
+    gemini_stt = stt_provider == "gemini"
+    if live:
+        stt_model = settings.gemini_live_model
+    else:
+        stt_model = settings.gemini_stt_model if gemini_stt else settings.mistral_stt_model
+    recorder.metrics["sttModel"] = stt_model
+    logger.info(
+        (
+            "Pipecat WebRTC session {} starting with voice_runtime={}, stt_provider={}, stt_model={}, "
+            "stt_target_delay_ms={}, vad_stop_secs={}, vad_start_secs={}, vad_confidence={}, "
+            "vad_min_volume={}, user_turn_stop_timeout={}, llm_model={}, tts_provider={}, "
+            "tts_transport={}, kokoro_voice={}"
+        ),
+        claims.session_id,
+        "gemini_live" if live else "pipeline",
+        stt_provider,
+        stt_model,
+        settings.mistral_stt_target_delay_ms,
+        settings.vad_stop_secs,
+        settings.vad_start_secs,
+        settings.vad_confidence,
+        settings.vad_min_volume,
+        settings.user_turn_stop_timeout,
+        settings.mistral_llm_model,
+        settings.tts_provider,
+        settings.tts_transport,
+        kokoro_voice,
+    )
+
+    if live:
+        llm = build_gemini_live(
+            settings,
+            system_instruction=_build_system_prompt(context),
+            temperature=context.temperature,
+            english=english,
+            push_to_talk=context.turn_mode == "push_to_talk",
+        )
+        stt = tts = None
+    else:
+        stt = _build_stt(english, gemini_stt)
+        tts = _build_tts(claims, context, kokoro_voice)
+        llm = _build_brain(claims, context, recorder)
+    # Browser events leave from the first stage that is always downstream of input.
+    events_out = llm if live else stt
+    session_cost = SessionCost()
+
+    def _price_session() -> dict:
+        if stt is not None:
+            session_cost.add_stt_audio(stt_model, stt.billed_audio_seconds)
+        return session_cost.summary()
+
+    recorder.price_session = _price_session
+
+    async def stage_event(event):
+        recorder.health_event("stage_" + event["voiceStage"])
+        await events_out.push_frame(OutputTransportMessageUrgentFrame(message=event))
+
+    stage_tracker = VoiceStageTracker(stage_event)
+
+    async def stt_event(event):
+        await stage_tracker.recognition_event(event["event"])
+        recorder.health_event("stt_" + event["event"])
+        await events_out.push_frame(OutputTransportMessageUrgentFrame(message={
+            "type": "stt_status", **event,
+        }))
+
+    stt_watchdog = (
+        SttLivenessWatchdog(
+            claims.session_id,
+            stt,
+            sample_rate=BROWSER_INPUT_SAMPLE_RATE,
+            deadline_secs=settings.stt_liveness_deadline_secs,
+            event_sink=stt_event,
+            policy=SpeechRecoveryPolicy(progress_timeout=settings.stt_progress_timeout_secs,
+                                        reconnect_timeout=settings.stt_reconnect_timeout_secs,
+                                        reconnect_cap=settings.stt_reconnect_cap_secs),
+            fallback=WhisperClient(settings.whisper_url, settings.whisper_token,
+                                   language="en" if english else None)
+            if settings.whisper_url and settings.whisper_token else None,
+        )
+        if not live and settings.stt_liveness_deadline_secs > 0
+        else None
+    )
+
+    def stt_provider_name() -> str:
+        if live:
+            return "gemini"
+        return "whisper" if stt.fallback_active else stt.PROVIDER
+
     first_message = _resolve_first_message(context)
     # Bound to a distinct name so it doesn't shadow the SessionContext
     # parameter that later setup code still reads (eagerness/turn_timeout).
-    llm_context = LLMContext(
-        messages=[
-            {"role": "system", "content": _build_system_prompt(context)},
-            {"role": "assistant", "content": first_message},
-        ]
-    )
+    if live:
+        # The system prompt travels in the Live session setup; Gemini voices the
+        # greeting itself, so it is asked for rather than pre-filled.
+        llm_context = LLMContext(
+            messages=[{"role": "user", "content": f"Greet the student by saying exactly: {first_message}"}]
+        )
+    else:
+        llm_context = LLMContext(
+            messages=[
+                {"role": "system", "content": _build_system_prompt(context)},
+                {"role": "assistant", "content": first_message},
+            ]
+        )
     push_to_talk = (
         PushToTalkProcessor(
             max_hold_secs=settings.ptt_max_hold_secs,
@@ -295,18 +358,20 @@ async def _run_transport_session(
         )
     aggregators = LLMContextAggregatorPair(llm_context, user_params=user_params)
 
-    @tts.event_handler("on_tts_request")
-    async def _on_tts_request(_tts, _context_id, text):
-        cleaned = " ".join(str(text or "").split())
-        preview = cleaned if len(cleaned) <= 140 else f"{cleaned[:137]}..."
-        logger.info(
-            "Pipecat session {} TTS request ctx={} chars={} transport={} text={!r}",
-            claims.session_id,
-            _context_id,
-            len(cleaned),
-            settings.tts_transport,
-            preview,
-        )
+    if tts is not None:
+
+        @tts.event_handler("on_tts_request")
+        async def _on_tts_request(_tts, _context_id, text):
+            cleaned = " ".join(str(text or "").split())
+            preview = cleaned if len(cleaned) <= 140 else f"{cleaned[:137]}..."
+            logger.info(
+                "Pipecat session {} TTS request ctx={} chars={} transport={} text={!r}",
+                claims.session_id,
+                _context_id,
+                len(cleaned),
+                settings.tts_transport,
+                preview,
+            )
 
     user_transcript = UserTranscriptProcessor(
         recorder, liveness_watchdog=stt_watchdog, push_to_talk=push_to_talk
@@ -316,27 +381,48 @@ async def _run_transport_session(
     agent_turns = AgentTurnCoordinator()
     browser_events = BrowserEventProcessor(recorder, agent_turns)
 
-    stages = [
-        transport.input(),
-        client_control,
-        *([push_to_talk] if push_to_talk else []),
-        *([stt_watchdog] if stt_watchdog else []),
-        VoiceStageTap(stage_tracker, input_side=True),
-        stt,
-        user_transcript,
-        RecoveryInputProcessor(recovery),
-        aggregators.user(),
-        ElapsedTimestampProcessor(recorder),
-        RecoveryContextProcessor(recovery),
-        VoiceStageTap(stage_tracker),
-        llm,
-        SpeechTextGuard(),
-        VoiceStageTap(stage_tracker),
-        tts,
-        browser_events,
-        transport.output(),
-        aggregators.assistant(),
-    ]
+    if live:
+        stages = [
+            transport.input(),
+            client_control,
+            *([push_to_talk] if push_to_talk else []),
+            VoiceStageTap(stage_tracker, input_side=True),
+            aggregators.user(),
+            # Gemini Live pushes the student's transcript upstream; catch it before
+            # the user aggregator consumes it.
+            user_transcript,
+            VoiceStageTap(stage_tracker),
+            llm,
+            CostMeter(session_cost),
+            # Sees the reply's text and its end, so playback ending returns to listening.
+            VoiceStageTap(stage_tracker),
+            browser_events,
+            transport.output(),
+            aggregators.assistant(),
+        ]
+    else:
+        stages = [
+            transport.input(),
+            client_control,
+            *([push_to_talk] if push_to_talk else []),
+            *([stt_watchdog] if stt_watchdog else []),
+            VoiceStageTap(stage_tracker, input_side=True),
+            stt,
+            user_transcript,
+            RecoveryInputProcessor(recovery),
+            aggregators.user(),
+            ElapsedTimestampProcessor(recorder),
+            RecoveryContextProcessor(recovery),
+            VoiceStageTap(stage_tracker),
+            llm,
+            CostMeter(session_cost),
+            SpeechTextGuard(),
+            VoiceStageTap(stage_tracker),
+            tts,
+            browser_events,
+            transport.output(),
+            aggregators.assistant(),
+        ]
     if settings.llm_input_debug:
         # Debug-only tap that dumps every LLM request context to /tmp; gated
         # because the dumps contain student answers.
@@ -421,7 +507,8 @@ async def _run_transport_session(
                 # live WebRTC track) or "http" (fetch pre-rendered WAVs).
                 "ttsTransport": settings.tts_transport,
                 "sttFallbackAvailable": bool(stt_watchdog and stt_watchdog.fallback_available),
-                "sttProvider": "whisper" if stt.fallback_active else "mistral",
+                "sttProvider": stt_provider_name(),
+                "voiceRuntime": "gemini_live" if live else "pipeline",
                 "turnMode": context.turn_mode,
             }
         )
@@ -459,7 +546,7 @@ async def _run_transport_session(
         logger.info(
             "Pipecat session {} greeting released ({})", claims.session_id, trigger
         )
-        await task.queue_frames([TTSSpeakFrame(first_message)])
+        await task.queue_frames([LLMRunFrame() if live else TTSSpeakFrame(first_message)])
 
     async def _greeting_fallback() -> None:
         await asyncio.sleep(greeting_client_ready_timeout_secs)

@@ -196,7 +196,9 @@ class PushToTalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.kinds(UserStartedSpeakingFrame), [])
 
 
-class PushToTalkTranscriptTests(unittest.IsolatedAsyncioTestCase):
+class _TranscriptHarness:
+    push_to_talk = None
+
     def setUp(self):
         self.recorder = SessionRecorder.__new__(SessionRecorder)
         self.recorder.session_id = "s"
@@ -205,7 +207,7 @@ class PushToTalkTranscriptTests(unittest.IsolatedAsyncioTestCase):
         self.recorder.health_event = lambda *a, **k: None
         self.recorder.duration_seconds = lambda: 1.0
         self.recorder._last_user_final_at = None
-        self.p = UserTranscriptProcessor(self.recorder, push_to_talk=MagicMock())
+        self.p = UserTranscriptProcessor(self.recorder, push_to_talk=self.push_to_talk)
         self.p.push_frame = AsyncMock()
 
     async def send(self, frame):
@@ -223,6 +225,11 @@ class PushToTalkTranscriptTests(unittest.IsolatedAsyncioTestCase):
 
     def final(self, text):
         return TranscriptionFrame(text=text, user_id="u", timestamp="t")
+
+
+
+class PushToTalkTranscriptTests(_TranscriptHarness, unittest.IsolatedAsyncioTestCase):
+    push_to_talk = MagicMock()
 
     async def test_pause_keeps_one_open_bubble_without_processing(self):
         await self.send(UserStartedSpeakingFrame())
@@ -292,3 +299,50 @@ class PushToTalkTranscriptTests(unittest.IsolatedAsyncioTestCase):
         turn_ids = [m["turnId"] for m in self.sent() if m["type"] == "transcript_update"]
         self.assertEqual(len(set(turn_ids)), 2)
         self.assertEqual([t["message"] for t in self.recorder.transcript], ["One.", "Two."])
+
+
+
+class AutoTurnTranscriptTests(_TranscriptHarness, unittest.IsolatedAsyncioTestCase):
+    async def test_finals_inside_one_turn_make_one_answer(self):
+        await self.send(UserStartedSpeakingFrame())
+        await self.send(self.final("One."))
+        await self.send(self.final("Two."))
+        self.assertFalse(any(m["type"] == "processing" for m in self.sent()))
+        await self.send(UserStoppedSpeakingFrame())
+
+        self.assertEqual(len({m["turnId"] for m in self.sent() if m["type"] == "transcript_update"}), 1)
+        self.assertEqual(self.sent()[-1]["type"], "processing")
+        self.assertEqual([t["message"] for t in self.recorder.transcript], ["One. Two."])
+
+    async def test_late_final_starts_its_own_answer(self):
+        await self.send(UserStartedSpeakingFrame())
+        await self.send(self.final("One."))
+        await self.send(UserStoppedSpeakingFrame())
+        await self.send(self.final("Two."))
+
+        self.assertEqual([t["message"] for t in self.recorder.transcript], ["One.", "Two."])
+        self.assertEqual(self.sent()[-1]["type"], "processing")
+
+
+class LateTranscriptTests(_TranscriptHarness, unittest.IsolatedAsyncioTestCase):
+    """Gemini Live: the student's words arrive after the agent began replying."""
+
+    async def test_late_answer_lands_before_the_reply_without_reopening_processing(self):
+        clock = iter([1.0, 9.0])
+        self.recorder.duration_seconds = lambda: next(clock)
+        await self.send(UserStartedSpeakingFrame())
+        await self.send(UserStoppedSpeakingFrame())
+        self.recorder.add_transcript("agent", "Good. Next question?")
+        await self.send(BotStartedSpeakingFrame())
+        await self.send(self.final("Plants make glucose."))
+
+        self.assertEqual([t["role"] for t in self.recorder.transcript], ["user", "agent"])
+        self.assertFalse(any(m["type"] == "processing" for m in self.sent()))
+
+    async def test_turn_closing_after_the_reply_started_does_not_reopen_processing(self):
+        await self.send(UserStartedSpeakingFrame())
+        await self.send(BotStartedSpeakingFrame())
+        await self.send(self.final("Plants make glucose."))
+        await self.send(UserStoppedSpeakingFrame())
+
+        self.assertFalse(any(m["type"] == "processing" for m in self.sent()))

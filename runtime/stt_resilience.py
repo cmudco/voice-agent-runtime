@@ -109,20 +109,23 @@ class _TimeoutGuardedConnection:
             pass
 
 
-class ResilientMistralSTTService(MistralSTTService):
-    """MistralSTTService that can rebuild its socket and replay buffered speech.
+class ResilientSTTMixin:
+    """The contract ``SttLivenessWatchdog`` drives: replay and the Whisper backup.
 
-    ``replay`` uses the same connection primitives the service itself uses
-    (``_disconnect``/``_connect``/``send_audio``/``flush_audio``); the lock
-    keeps the ordinary per-chunk streaming in ``run_stt`` from racing a
-    reconnect and re-triggering the service's own lazy connect mid-rebuild.
+    While the backup is active the upstream socket stays closed and its late
+    results are dropped. Subclasses supply ``replay``; the lock keeps the
+    per-chunk streaming in ``run_stt`` from racing a rebuild.
     """
+
+    PROVIDER: str
 
     def __init__(self, *args, start_in_fallback=False, **kwargs):
         super().__init__(*args, **kwargs)
         self._replay_lock = asyncio.Lock()
         self._session_over = False
         self.fallback_active = start_in_fallback
+        # Seconds of audio actually streamed upstream, which is what providers bill.
+        self.billed_audio_seconds = 0.0
 
     async def activate_fallback(self):
         self.fallback_active = True
@@ -156,16 +159,12 @@ class ResilientMistralSTTService(MistralSTTService):
         if self.fallback_active or self._session_over:
             return
         await super()._connect()
-        if self._connection is not None and not isinstance(
-            self._connection, _TimeoutGuardedConnection
-        ):
-            self._connection = _TimeoutGuardedConnection(self._connection)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         # Audio frames queued behind the End/CancelFrame still reach this
-        # service after stop() has closed the socket; the base class would
-        # lazily reconnect for them, leaving an orphan Mistral session that
-        # dies with 1011/timeout errors ~30s after the session ended.
+        # service after stop() has closed the socket; reconnecting for them
+        # would leave an orphan upstream session that dies with timeout
+        # errors ~30s after the session ended.
         if self._session_over or self.fallback_active:
             yield None
             return
@@ -173,8 +172,30 @@ class ResilientMistralSTTService(MistralSTTService):
             if self._session_over or self.fallback_active:
                 yield None
                 return
+            if self._billable(audio):
+                self.billed_audio_seconds += len(audio) / (self.sample_rate * 2)
             async for frame in super().run_stt(audio):
                 yield frame
+
+    def _billable(self, audio: bytes) -> bool:
+        return True
+
+    async def replay(self, audio: bytes) -> bool:
+        """Rebuild the connection and re-send ``audio`` for transcription."""
+        raise NotImplementedError
+
+
+class ResilientMistralSTTService(ResilientSTTMixin, MistralSTTService):
+    """MistralSTTService that can rebuild its socket and replay buffered speech."""
+
+    PROVIDER = "mistral"
+
+    async def _connect(self):
+        await super()._connect()
+        if self._connection is not None and not isinstance(
+            self._connection, _TimeoutGuardedConnection
+        ):
+            self._connection = _TimeoutGuardedConnection(self._connection)
 
     # Mistral rejects audio chunks over 262144 raw bytes (~8s at 16kHz mono),
     # so replays must be sent in pieces. One second per send mirrors the
@@ -184,7 +205,6 @@ class ResilientMistralSTTService(MistralSTTService):
     REPLAY_CHUNK_BYTES = 32_000
 
     async def replay(self, audio: bytes) -> bool:
-        """Rebuild the connection and re-send ``audio`` for transcription."""
         if self._session_over:
             return False
         async with self._replay_lock:
@@ -231,7 +251,7 @@ class SttLivenessWatchdog(FrameProcessor):
     def __init__(
         self,
         session_id: str,
-        stt: ResilientMistralSTTService,
+        stt: ResilientSTTMixin,
         *,
         sample_rate: int,
         deadline_secs: float,
@@ -357,7 +377,7 @@ class SttLivenessWatchdog(FrameProcessor):
             await self.push_frame(OutputTransportMessageUrgentFrame(message={
                 "type": "stt_switch_ack", "requestId": request_id,
                 "accepted": accepted,
-                "provider": "whisper" if accepted else "mistral",
+                "provider": "whisper" if accepted else self._stt.PROVIDER,
             }))
 
     async def switch_to_fallback(self, *, reason: str) -> bool:
@@ -393,12 +413,12 @@ class SttLivenessWatchdog(FrameProcessor):
 
     async def _revert_to_primary(self) -> None:
         """First backup batch after an automatic switch heard nothing: treat the
-        stall as noise and hand recognition back to Mistral."""
+        stall as noise and hand recognition back to the primary engine."""
         self._probation = False
         self._fallback_active = False
         self._stt.deactivate_fallback()
         self._progress = SpeechProgress(self._policy)
-        await self._emit_event("fallback_reverted", provider="mistral")
+        await self._emit_event("fallback_reverted", provider=self._stt.PROVIDER)
         if self._progress_task is None or self._progress_task.done():
             self._progress_task = self._spawn(self._monitor_progress())
 

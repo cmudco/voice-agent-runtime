@@ -16,7 +16,7 @@ from runtime.whisper_worker import create_app, MAX_AUDIO_BYTES
 
 class FallbackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.stt = SimpleNamespace(replay=AsyncMock(return_value=False),
+        self.stt = SimpleNamespace(PROVIDER="mistral", replay=AsyncMock(return_value=False),
                                    activate_fallback=AsyncMock(), publish_fallback=AsyncMock())
         self.client = SimpleNamespace(transcribe=AsyncMock(return_value="Recovered answer"))
         self.events = AsyncMock()
@@ -158,6 +158,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         service = object.__new__(ResilientMistralSTTService)
         service.fallback_active = True
         service._session_over = False
+        service._connection = None
         with patch.object(MistralSTTService, "_connect", new_callable=AsyncMock) as connect:
             await service._connect()
             self.assertEqual([f async for f in service.run_stt(b"x")], [None])
@@ -206,7 +207,7 @@ class SwitchRaceTests(unittest.IsolatedAsyncioTestCase):
             self.activate_entered.set()
             await self.activate_release.wait()
 
-        self.stt = SimpleNamespace(replay=AsyncMock(return_value=False),
+        self.stt = SimpleNamespace(PROVIDER="mistral", replay=AsyncMock(return_value=False),
                                    activate_fallback=AsyncMock(side_effect=slow_activate),
                                    publish_fallback=AsyncMock())
         self.client = SimpleNamespace(transcribe=AsyncMock(return_value="Recovered answer"))
@@ -333,7 +334,7 @@ class WorkerLanguageTests(unittest.TestCase):
 
 class ProbationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.stt = SimpleNamespace(replay=AsyncMock(return_value=False),
+        self.stt = SimpleNamespace(PROVIDER="mistral", replay=AsyncMock(return_value=False),
                                    activate_fallback=AsyncMock(), deactivate_fallback=Mock(),
                                    publish_fallback=AsyncMock())
         self.client = SimpleNamespace(transcribe=AsyncMock(return_value=""))

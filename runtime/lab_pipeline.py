@@ -1,10 +1,11 @@
-"""STT Lab: an isolated mic → Voxtral pipeline with everything observable.
+"""STT Lab: an isolated mic → STT pipeline with everything observable.
 
 When transcription quality is questioned ("gibberish", wrong language, "not
 what I said"), the exam pipeline has too many moving parts to argue about.
 A lab session strips it to the minimum — browser mic → WebRTC → STT — and
 mirrors every observable to the browser data channel so QA can see exactly
-what the runtime hears and what Voxtral answers:
+what the runtime hears and what the STT engine (Voxtral, Gemini or the
+Whisper backup) answers:
 
     lab_config       session/gate/model parameters at connect
     lab_levels       server-heard audio levels every second (vs the VAD gate)
@@ -16,7 +17,7 @@ what the runtime hears and what Voxtral answers:
     lab_error        every error the pipeline surfaces, none swallowed
 
 No LLM, no TTS, no exam context, no Django callbacks: the only variables
-left are the microphone, the network, and Voxtral.
+left are the microphone, the network, and the STT engine.
 """
 
 import time
@@ -46,6 +47,7 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from runtime.audio_constants import AGENT_OUTPUT_SAMPLE_RATE, BROWSER_INPUT_SAMPLE_RATE
+from runtime.gemini_stt import build_gemini_stt
 from runtime.processors import AudioInputDebugProcessor
 from runtime.sentry import tag_session
 from runtime.session_tokens import SessionClaims
@@ -144,6 +146,7 @@ class LabEventMirror(FrameProcessor):
         import numpy as np
 
         from pipecat.audio.utils import calculate_audio_volume
+        from pipecat.audio.volume import VOLUME_WINDOW_SECS
 
         audio = bytes(self._window)
         self._window = bytearray()
@@ -152,7 +155,7 @@ class LabEventMirror(FrameProcessor):
             return
         peak = float(np.abs(samples.astype(np.int32)).max()) / 32768.0
         rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float64))))) / 32768.0
-        chunk = max(2, int(self._sample_rate * 0.25) * 2)
+        chunk = max(2, int(self._sample_rate * VOLUME_WINDOW_SECS) * 2)
         volumes = [
             calculate_audio_volume(audio[o : o + chunk], self._sample_rate)
             for o in range(0, len(audio) - chunk + 1, chunk)
@@ -179,6 +182,8 @@ class LabTranscriptMirror(FrameProcessor):
         self._turn_id = 0
         self._turn_open = False
         self._turn_stopped_at: float | None = None
+        # Gemini finalizes at its own pauses inside one turn; show the whole turn.
+        self._segments: list[str] = []
 
     async def _emit(self, message: dict) -> None:
         await self.push_frame(
@@ -194,17 +199,19 @@ class LabTranscriptMirror(FrameProcessor):
                 self._turn_open = True
                 self._turn_id += 1
                 self._turn_stopped_at = None
+                self._segments = []
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             self._turn_stopped_at = time.monotonic()
         elif isinstance(frame, InterimTranscriptionFrame):
             if self._watchdog is not None:
                 self._watchdog.notify_transcript(is_final=False, text=frame.text or "")
+            text = " ".join([*self._segments, frame.text or ""]).strip()
             await self._emit(
                 {
                     "type": "transcript_update",
                     "role": "user",
-                    "message": frame.text or "",
-                    "content": frame.text or "",
+                    "message": text,
+                    "content": text,
                     "turnId": self._turn_id,
                     "isFinal": False,
                 }
@@ -223,6 +230,10 @@ class LabTranscriptMirror(FrameProcessor):
             turn_id = 1_000_000 + batch_id if batch_id is not None else self._turn_id
             if batch_id is not None:
                 latency_ms = round((time.monotonic() - frame.queued_at) * 1000)
+                text = frame.text or ""
+            else:
+                self._segments.append(frame.text or "")
+                text = " ".join(self._segments).strip()
             logger.info(
                 "Lab session {} final turn={} language={} latency_ms={} chars={}",
                 self._session_id,
@@ -235,8 +246,8 @@ class LabTranscriptMirror(FrameProcessor):
                 {
                     "type": "transcript_update",
                     "role": "user",
-                    "message": frame.text or "",
-                    "content": frame.text or "",
+                    "message": text,
+                    "content": text,
                     "turnId": turn_id,
                     "isFinal": True,
                     "language": str(language) if language else None,
@@ -254,12 +265,15 @@ class LabTranscriptMirror(FrameProcessor):
 async def run_lab_webrtc_session(webrtc_connection, claims: SessionClaims, *, provider: str = "mistral") -> None:
     """Build and run the isolated STT Lab pipeline for one browser session."""
     tag_session(claims)
+    gemini_stt = provider == "gemini"
+    stt_model = settings.gemini_stt_model if gemini_stt else settings.mistral_stt_model
     logger.info(
-        "STT Lab session {} starting for user {} (stt_model={}, gate min_volume={} "
+        "STT Lab session {} starting for user {} (provider={}, stt_model={}, gate min_volume={} "
         "confidence={}, liveness deadline={}s)",
         claims.session_id,
         claims.user_id,
-        settings.mistral_stt_model,
+        provider,
+        stt_model,
         settings.vad_min_volume,
         settings.vad_confidence,
         settings.stt_liveness_deadline_secs,
@@ -277,16 +291,19 @@ async def run_lab_webrtc_session(webrtc_connection, claims: SessionClaims, *, pr
         ),
     )
 
-    stt = ResilientMistralSTTService(
-        api_key=settings.mistral_api_key or "unused-in-whisper-mode",
-        start_in_fallback=provider == "whisper",
-        sample_rate=BROWSER_INPUT_SAMPLE_RATE,
-        target_streaming_delay_ms=settings.mistral_stt_target_delay_ms,
-        settings=MistralSTTService.Settings(
-            model=settings.mistral_stt_model,
-            language=Language.EN,
-        ),
-    )
+    if gemini_stt:
+        stt = build_gemini_stt(settings, english=True)
+    else:
+        stt = ResilientMistralSTTService(
+            api_key=settings.mistral_api_key or "unused-in-whisper-mode",
+            start_in_fallback=provider == "whisper",
+            sample_rate=BROWSER_INPUT_SAMPLE_RATE,
+            target_streaming_delay_ms=settings.mistral_stt_target_delay_ms,
+            settings=MistralSTTService.Settings(
+                model=settings.mistral_stt_model,
+                language=Language.EN,
+            ),
+        )
 
     task_holder: dict = {}
 
@@ -317,6 +334,14 @@ async def run_lab_webrtc_session(webrtc_connection, claims: SessionClaims, *, pr
         if settings.stt_liveness_deadline_secs > 0 or provider == "whisper"
         else None
     )
+
+    def stt_provider_name() -> str:
+        return "whisper" if stt.fallback_active else stt.PROVIDER
+
+    def stt_model_name() -> str:
+        if stt.fallback_active:
+            return "self-hosted Whisper"
+        return stt_model
 
     stages = [
         transport.input(),
@@ -359,14 +384,14 @@ async def run_lab_webrtc_session(webrtc_connection, claims: SessionClaims, *, pr
                     "ttsTransport": settings.tts_transport,
                     "mode": "lab",
                     "sttFallbackAvailable": bool(watchdog and watchdog.fallback_available),
-                    "sttProvider": "whisper" if stt.fallback_active else "mistral",
+                    "sttProvider": stt_provider_name(),
                 }
             ),
             OutputTransportMessageUrgentFrame(
                 message={
                     "type": "lab_config",
-                    "sttModel": "self-hosted Whisper" if stt.fallback_active else settings.mistral_stt_model,
-                    "sttProvider": "whisper" if stt.fallback_active else "mistral",
+                    "sttModel": stt_model_name(),
+                    "sttProvider": stt_provider_name(),
                     "gateMinVolume": settings.vad_min_volume,
                     "gateConfidence": settings.vad_confidence,
                     "livenessDeadlineSecs": settings.stt_liveness_deadline_secs,
@@ -377,7 +402,8 @@ async def run_lab_webrtc_session(webrtc_connection, claims: SessionClaims, *, pr
 
     @stt.event_handler("on_connected")
     async def _on_stt_connected(service):
-        request_id = getattr(service._connection, "request_id", None)
+        # Mistral exposes a request id for support tickets; Gemini has none.
+        request_id = getattr(getattr(service, "_connection", None), "request_id", None)
         await _queue_message(
             {"type": "lab_stt", "event": "connected", "requestId": request_id}
         )

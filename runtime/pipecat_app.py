@@ -63,7 +63,7 @@ class WebRTCOfferRequest(BaseModel):
     pc_id: str | None = Field(default=None, alias="pcId")
     restart_pc: bool | None = Field(default=None, alias="restartPc")
     request_data: dict[str, Any] | None = Field(default=None, alias="requestData")
-    stt_provider: Literal["mistral", "whisper"] = Field(default="mistral", alias="sttProvider")
+    stt_provider: Literal["mistral", "whisper", "gemini"] = Field(default="mistral", alias="sttProvider")
 
 
 def _validate_claims(session_id: str, token: str):
@@ -100,11 +100,12 @@ async def create_webrtc_session(
     """Authenticate, accept a browser WebRTC offer, and start the Pipecat task."""
     claims = _validate_claims(session_id, token)
 
-    if offer.stt_provider == "whisper":
-        if claims.mode != "lab":
-            raise HTTPException(status_code=400, detail="Provider selection is available only in the STT lab")
-        if not settings.whisper_url or not settings.whisper_token:
-            raise HTTPException(status_code=503, detail="Self-hosted Whisper is not configured on this runtime")
+    if offer.stt_provider != "mistral" and claims.mode != "lab":
+        raise HTTPException(status_code=400, detail="Provider selection is available only in the STT lab")
+    if offer.stt_provider == "whisper" and not (settings.whisper_url and settings.whisper_token):
+        raise HTTPException(status_code=503, detail="Self-hosted Whisper is not configured on this runtime")
+    if offer.stt_provider == "gemini" and not settings.gemini_api_key:
+        raise HTTPException(status_code=503, detail="Gemini is not configured on this runtime")
 
     if claims.mode == "lab":
         # STT Lab sessions are self-contained: no exam context to fetch, no
