@@ -24,7 +24,7 @@ flowchart LR
     live --> out
 ```
 
-| | Standard + Voxtral | Standard + Gemini STT | Gemini Live |
+| | Standard + Voxtral (current setup) | Standard + Gemini STT | Gemini Live |
 | --- | --- | --- | --- |
 | What runs | Voxtral, brain model, Kokoro | Gemini transcription, brain model, Kokoro | One Google model |
 | Wait for a reply | 4.0 s | 3.2 s | **0.9 s** |
@@ -98,9 +98,14 @@ The 36-second sessions, scaled to a 10-minute exam of about 20 turns:
 
 | Runtime | Straight ×16 scaling | Realistic 10 minutes | Where the money goes |
 | --- | --- | --- | --- |
-| Standard + Voxtral | — | **about $0.09** | speech-to-text 10.1 min × $0.008 = $0.081; brain about $0.008 |
+| Standard + Voxtral, at list price | — | **about $0.09** | speech-to-text 10.1 min × $0.008 = $0.081; brain about $0.008 |
+| Standard + Voxtral, today (free Mistral plan) | — | **about $0.008** | brain only; Voxtral costs the organization nothing |
 | Standard + Gemini STT | $0.10 | **about $0.10** | speech-to-text 10.1 min × $0.009 = $0.091; brain about $0.008 |
 | Gemini Live | $0.19 | **about $0.29–0.45** | audio in about $0.23; audio out $0.04; text $0.02 |
+
+Today's setup is Standard + Voxtral, and the organization's Mistral account is on a free plan, so
+the only real cost is the brain model, about $0.008 per 10 minutes. The list-price row is what the
+same setup costs once that plan ends.
 
 The Standard runtime scales in a straight line: almost all of it is speech-to-text minutes. The
 brain re-reads the conversation as text each turn (about 455 tokens at first, growing about 100 per
@@ -124,14 +129,15 @@ of the exam.
 ```mermaid
 xychart-beta
     title "Monthly bill at 1,000 ten-minute sessions (USD, estimate)"
-    x-axis ["Standard + Voxtral", "Standard + Gemini STT", "Gemini Live (short answers)", "Gemini Live (long answers)"]
+    x-axis ["Voxtral today (free plan)", "Voxtral (list price)", "Standard + Gemini STT", "Gemini Live (short answers)", "Gemini Live (long answers)"]
     y-axis "USD" 0 --> 500
-    bar [90, 100, 290, 450]
+    bar [8, 90, 100, 290, 450]
 ```
 
 | Runtime | 1,000 sessions | 10,000 sessions |
 | --- | --- | --- |
-| Standard + Voxtral | about $90 | about $900 |
+| Standard + Voxtral, today (free Mistral plan) | about $8 | about $80 |
+| Standard + Voxtral, at list price | about $90 | about $900 |
 | Standard + Gemini STT | about $100 | about $1,000 |
 | Gemini Live | about $290–450 | about $2,900–4,500 |
 
@@ -196,3 +202,9 @@ Each wallet line explains itself: duration, runtime and what each part cost. For
 2. **Whether to bill cancelled sessions.** Today only completed sessions are charged.
 3. **Whether to pilot Gemini Live** with one class before offering it widely, given it is a
    Google preview with no backup recognition.
+4. **What to charge owners for Voxtral while the Mistral plan is free.** The runtime prices Voxtral
+   at its list price ($0.008 per minute), so owners are charged about $0.08 per 10 minutes the
+   organization does not pay today. Set its price to $0 in `runtime/session_cost.py` to charge only
+   what the organization actually pays.
+5. **Free-plan terms.** Check the Mistral free plan's rate limits and data-use terms before relying
+   on it for student exams at scale.
