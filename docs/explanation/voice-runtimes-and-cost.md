@@ -78,22 +78,41 @@ on 2026-12-04; update the file when providers change them.
 | Gemini 4 Live | $3.00 audio in / $12.00 audio out per 1M tokens | Google's 3.8 Live rates (4 Live is not on Google's page yet) |
 | Kokoro voice, Whisper backup | $0 | Self-hosted |
 
+### Measured sessions
+
+Real browser exams on 2026-12-04, as charged to the owner's DARE wallet:
+
+| Runtime | Length | Charged | Breakdown |
+| --- | --- | --- | --- |
+| Standard + Gemini STT | 37 s | $0.006123 | speech-to-text 0.662 min × $0.009 = $0.005958; brain 455 in / 34 out tokens = $0.000165 |
+| Standard + Gemini STT | 2m 16s | $0.021330 | speech-to-text 2.3 min = $0.020832; brain 1,434 in / 93 out tokens = $0.000498 |
+| Gemini Live | 36 s | $0.011208 | text 2,130 in / 217 out = $0.002575; audio 982 in / 474 out = $0.008634 |
+| Gemini Live | 2m 18s | $0.016696 | text and audio tokens as Google reported them per turn |
+
+Speech-to-text bills a few seconds more than the session length, because the microphone streams
+from the moment the connection opens.
+
 ### Per 10-minute session
 
-Both 2.3-minute browser exams were measured, then scaled to 10 minutes:
+The 36-second sessions, scaled to a 10-minute exam of about 20 turns:
 
-| Runtime | Measured, 2.3 min | Estimated, 10 min |
-| --- | --- | --- |
-| Standard + Voxtral | not measured | about $0.08–0.09 (speech-to-text $0.080 + brain) |
-| Standard + Gemini STT | $0.021 | about $0.09–0.10 (speech-to-text $0.090 + brain) |
-| Gemini Live | $0.017 | about $0.15–0.50 |
+| Runtime | Straight ×16 scaling | Realistic 10 minutes | Where the money goes |
+| --- | --- | --- | --- |
+| Standard + Voxtral | — | **about $0.09** | speech-to-text 10.1 min × $0.008 = $0.081; brain about $0.008 |
+| Standard + Gemini STT | $0.10 | **about $0.10** | speech-to-text 10.1 min × $0.009 = $0.091; brain about $0.008 |
+| Gemini Live | $0.19 | **about $0.29–0.45** | audio in about $0.23; audio out $0.04; text $0.02 |
 
-Gemini Live has a wide range because Google bills each turn for the whole conversation so far,
-not just the new audio. Earlier student and agent audio, and the system prompt, are billed again on
-every turn, so cost grows with the number of turns rather than the minutes. The measured run shows
-it: the student spoke for about 16 seconds (about 410 audio tokens), yet 1,810 audio input tokens
-were billed. Twenty turns in 10 minutes works out to about $0.49. A full 10-minute session has not
-been measured yet.
+The Standard runtime scales in a straight line: almost all of it is speech-to-text minutes. The
+brain re-reads the conversation as text each turn (about 455 tokens at first, growing about 100 per
+turn, so about 28,000 tokens over 20 replies), but text is cheap.
+
+Gemini Live does not scale in a straight line. Google bills each turn for the whole conversation so
+far, not just the new audio: earlier student and agent audio, and the system prompt, are billed
+again on every turn. In the 36-second session each turn added about 360 audio tokens to the
+conversation, and the same pattern predicts the 982 audio tokens billed there. Over 20 turns the
+re-sent audio adds up to about 75,000 tokens ($0.23), plus about 3,300 tokens of agent voice
+($0.04) and the system prompt re-sent each turn ($0.02): about $0.29. Students who talk 20–30
+seconds per answer push it toward $0.45. A full 10-minute session has not been measured yet.
 
 The runtime charges what Google reports for each turn (`usage_metadata`), so the wallet debit
 follows the real bill whatever the turn count. Capping the remembered context (sliding-window
@@ -105,16 +124,20 @@ of the exam.
 ```mermaid
 xychart-beta
     title "Monthly bill at 1,000 ten-minute sessions (USD, estimate)"
-    x-axis ["Standard + Voxtral", "Standard + Gemini STT", "Gemini Live (few turns)", "Gemini Live (20 turns)"]
-    y-axis "USD" 0 --> 550
-    bar [85, 95, 150, 490]
+    x-axis ["Standard + Voxtral", "Standard + Gemini STT", "Gemini Live (short answers)", "Gemini Live (long answers)"]
+    y-axis "USD" 0 --> 500
+    bar [90, 100, 290, 450]
 ```
 
 | Runtime | 1,000 sessions | 10,000 sessions |
 | --- | --- | --- |
-| Standard + Voxtral | about $85 | about $850 |
-| Standard + Gemini STT | about $95 | about $950 |
-| Gemini Live | about $150–500 | about $1,500–5,000 |
+| Standard + Voxtral | about $90 | about $900 |
+| Standard + Gemini STT | about $100 | about $1,000 |
+| Gemini Live | about $290–450 | about $2,900–4,500 |
+
+At 10 minutes, Gemini Live costs about 3 to 4 times the Standard runtime, and the gap widens as
+exams get longer. The Gemini rates are estimates until checked against the Google Cloud billing
+console.
 
 ## How a session's cost reaches DARE
 
@@ -169,7 +192,7 @@ Each wallet line explains itself: duration, runtime and what each part cost. For
 
 1. **Default runtime for new assignments.** Options: Standard + Voxtral (today, cheapest
    speech-to-text), Standard + Gemini STT (more accurate, about $0.01 more per session) or Gemini
-   Live (fastest replies, but a preview and roughly 2 to 5 times the cost of Standard).
+   Live (fastest replies, but a preview and about 3 to 4 times the cost of Standard at 10 minutes).
 2. **Whether to bill cancelled sessions.** Today only completed sessions are charged.
 3. **Whether to pilot Gemini Live** with one class before offering it widely, given it is a
    Google preview with no backup recognition.
